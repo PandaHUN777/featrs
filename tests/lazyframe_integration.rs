@@ -332,3 +332,99 @@ fn failed_fit_lazy_leaves_transformer_unfitted() {
         Err(Error::NotFitted(_))
     ));
 }
+
+#[derive(Clone, Copy)]
+enum ChangeShape {
+    Identity,
+    DropRows,
+    DropColumns,
+}
+
+impl Fit<DataFrame> for ChangeShape {
+    type Output = ();
+
+    fn fit(&mut self, _: DataFrame) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+impl Transform<DataFrame> for ChangeShape {
+    type Output = DataFrame;
+
+    fn transform(&self, x: DataFrame) -> Result<DataFrame, Error> {
+        // Keep the first fit valid so the failing refit must clear the fitted state.
+        if x.height() == 1 {
+            return Ok(x);
+        }
+        Ok(match self {
+            Self::Identity => x,
+            Self::DropRows => x.head(Some(1)),
+            Self::DropColumns => DataFrame::empty_with_height(x.height()),
+        })
+    }
+}
+
+impl TransformLazy for ChangeShape {
+    type Output = polars::prelude::LazyFrame;
+
+    fn transform_lazy(&self, x: Self::Output) -> Result<Self::Output, Error> {
+        Ok(x)
+    }
+}
+
+impl FeatureNamesOut for ChangeShape {
+    fn feature_names_out(&self, columns: &[String]) -> Result<Vec<String>, Error> {
+        Ok(columns.to_vec())
+    }
+}
+
+fn assert_fit_shape_error(change: ChangeShape, reason: &str, fit_lazy: bool) {
+    let df = sample_frame();
+    let mut lazy = LazyPipeline::new(vec![
+        ("change_shape".into(), Box::new(change)),
+        ("identity".into(), Box::new(ChangeShape::Identity)),
+    ])
+    .unwrap();
+    lazy.fit(df.head(Some(1))).unwrap();
+    let result = if fit_lazy {
+        lazy.fit_lazy(df.clone().lazy())
+    } else {
+        lazy.fit(df.clone())
+    };
+    let err = result.unwrap_err();
+    assert!(matches!(err, Error::InvalidInput(_)), "{err}");
+    assert!(err.to_string().contains("step 0 ('change_shape')"), "{err}");
+    assert!(err.to_string().contains(reason), "{err}");
+
+    let mut eager = Pipeline::new(vec![
+        ("change_shape".into(), Box::new(change)),
+        ("identity".into(), Box::new(ChangeShape::Identity)),
+    ])
+    .unwrap();
+    let eager_err = eager.fit(df.clone()).unwrap_err();
+    assert_eq!(err.to_string(), eager_err.to_string());
+    assert!(matches!(
+        lazy.transform_lazy(df.lazy()),
+        Err(Error::NotFitted(_))
+    ));
+}
+
+#[test]
+fn pipeline_fit_rejects_changed_intermediate_rows() {
+    assert_fit_shape_error(ChangeShape::DropRows, "returned 1 rows", false);
+}
+
+#[test]
+fn pipeline_fit_rejects_intermediate_frame_without_columns() {
+    assert_fit_shape_error(ChangeShape::DropColumns, "0 columns", false);
+}
+
+#[test]
+fn pipeline_fit_lazy_rejects_changed_intermediate_rows() {
+    assert_fit_shape_error(ChangeShape::DropRows, "returned 1 rows", true);
+}
+
+#[test]
+fn pipeline_fit_lazy_rejects_intermediate_frame_without_columns() {
+    assert_fit_shape_error(ChangeShape::DropColumns, "0 columns", true);
+}
